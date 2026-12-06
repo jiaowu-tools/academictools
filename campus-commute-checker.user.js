@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小蚁课表校区通勤核对助手
 // @namespace    local.codex.campus-commute-checker
-// @version      1.7.1
+// @version      1.7.2
 // @description  在小蚁教师课表页检查校区通勤冲突，并查找老师/督导共同空档
 // @match        https://www.antiedu.tech/*
 // @downloadURL  https://raw.githubusercontent.com/jiaowu-tools/academictools/main/campus-commute-checker.user.js
@@ -15,7 +15,7 @@
 
   // Version rule: keep this value in sync with @version above.
   // x.y.9 -> x.y.10 -> x.(y+1).0; when y=10 and z+1>10, roll to (x+1).0.0.
-  const SCRIPT_VERSION = '1.7.1';
+  const SCRIPT_VERSION = '1.7.2';
   const PANEL_POSITION_STORAGE_KEY = 'campus-commute-checker.panelPosition';
   const DRAFT_NOTE_POSITION_STORAGE_KEY = 'campus-commute-checker.draftNotePosition';
   const DRAFT_MODAL_POSITION_STORAGE_KEY = 'campus-commute-checker.draftModalPosition';
@@ -2223,6 +2223,7 @@
             <button class="ccheck-btn ccheck-btn-primary" type="button" data-smart-meeting-fill>识别并填写</button>
             <button class="ccheck-btn" type="button" data-smart-meeting-clear>清空</button>
           </div>
+          <div data-smart-meeting-choices hidden></div>
         </div>
         <div class="ccheck-attendee-helper-section">
           <label class="ccheck-attendee-helper-label" for="ccheck-attendee-names">参会人粘贴选择</label>
@@ -2292,23 +2293,28 @@
       const draft = parseSmartMeetingText(text, {
         meetingFormKind: getMeetingFormKindFromPath()
       });
+      const choices = helper.querySelector('[data-smart-meeting-choices]');
+      choices.replaceChildren();
+      choices.hidden = !draft.drafts?.length;
+      if (draft.drafts?.length) {
+        draft.drafts.forEach((item, index) => {
+          const button = document.createElement('button');
+          button.type = 'button';
+          button.className = 'ccheck-btn';
+          button.textContent = `${index + 1}. ${item.meetingName || '名称待确认'}｜${item.teachers?.join('、') || '人员待确认'}｜${item.date || '日期待确认'} ${item.startTime || ''}-${item.endTime || ''}｜${item.meetingCampus || '校区未提供'}${item.ok ? '：填写此条' : `：${item.message}`}`;
+          button.disabled = !item.ok;
+          button.addEventListener('click', async () => {
+            choices.hidden = true;
+            await fillSmartMeetingDraftFromHelper(helper, item);
+          });
+          choices.appendChild(button);
+        });
+      }
       if (!draft.ok) {
         setMeetingAttendeeHelperResult(draft.message);
         return;
       }
-      const attendeeTextarea = helper.querySelector('#ccheck-attendee-names');
-      if (attendeeTextarea && draft.teachers.length) attendeeTextarea.value = draft.teachers.join('\n');
-      setMeetingAttendeeHelperResult('已识别，正在填写会议信息...');
-      clearRecurringMeetingQueue();
-      state.currentMeetingDraft = draft;
-      const filled = applyMeetingDraftToForm(draft);
-      const fieldResult = await autoFillMeetingDraftExtraFields(draft);
-      let attendeeResult = { selected: [], missed: draft.teachers, skipped: true, reason: '未识别到参会人。' };
-      if (draft.teachers.length) {
-        attendeeResult = await trySelectMeetingAttendees({ teachers: draft.teachers });
-      }
-      showMeetingDraftNote(draft, formatMeetingDraftNoteMessage(attendeeResult, fieldResult));
-      setMeetingAttendeeHelperResult(formatSmartMeetingFillResult(filled, fieldResult, attendeeResult, draft));
+      await fillSmartMeetingDraftFromHelper(helper, draft);
     });
 
     helper.querySelector('[data-attendee-helper-select]')?.addEventListener('click', async () => {
@@ -2322,6 +2328,26 @@
       const result = await trySelectMeetingAttendees({ teachers });
       setMeetingAttendeeHelperResult(formatMeetingAttendeeHelperResult(result));
     });
+  }
+
+  async function fillSmartMeetingDraftFromHelper(helper, draft) {
+    const buttons = Array.from(helper.querySelectorAll('[data-smart-meeting-fill], [data-smart-meeting-choices] button')).filter((button) => !button.disabled);
+    buttons.forEach((button) => { button.disabled = true; });
+    try {
+      const attendeeTextarea = helper.querySelector('#ccheck-attendee-names');
+      if (attendeeTextarea) attendeeTextarea.value = draft.teachers.join('\n');
+      setMeetingAttendeeHelperResult('已识别，正在填写会议信息...');
+      clearRecurringMeetingQueue();
+      state.currentMeetingDraft = draft;
+      const filled = applyMeetingDraftToForm(draft);
+      const fieldResult = await autoFillMeetingDraftExtraFields(draft);
+      let attendeeResult = { selected: [], missed: draft.teachers, skipped: true, reason: '未识别到参会人。' };
+      if (draft.teachers.length) attendeeResult = await trySelectMeetingAttendees({ teachers: draft.teachers });
+      showMeetingDraftNote(draft, formatMeetingDraftNoteMessage(attendeeResult, fieldResult));
+      setMeetingAttendeeHelperResult(formatSmartMeetingFillResult(filled, fieldResult, attendeeResult, draft));
+    } finally {
+      buttons.forEach((button) => { button.disabled = false; });
+    }
   }
 
   function parsePastedTeacherNames(text) {
@@ -2378,35 +2404,47 @@
   }
 
   function parseSmartMeetingText(text, options = {}) {
-    const raw = String(text || '').trim();
+    const raw = String(text || '').replace(/\\(?=[~～\r\n])/gu, '').trim();
     if (!raw) return { ok: false, message: '请先粘贴要排会议的信息。' };
-    const normalizedText = normalizeSmartMeetingText(raw);
-    const compactRaw = compactSmartMeetingText(raw);
+    const occupyRequests = raw.split(/[;；\r\n]+/u).map((part) => part.trim()).filter((part) => extractSmartMeetingTeacherOccupyRequest(part));
+    if (occupyRequests.length > 1) {
+      return {
+        ok: false,
+        message: `识别到 ${occupyRequests.length} 条独立占空安排，请选择一条填写；其余安排请新建会议后再粘贴选择。`,
+        drafts: occupyRequests.map((part) => parseSmartMeetingText(part, options))
+      };
+    }
+    // 单条占空请求只从该条取日期，后面的“今天排课”等确认备注不参与解析。
+    const meetingText = occupyRequests.length === 1
+      ? raw.split(/[;；\r\n]+/u).filter((line) => !isSmartMeetingConfirmationNoteLine(line)).join('\n')
+      : raw;
+    const normalizedText = normalizeSmartMeetingText(meetingText);
+    const compactRaw = compactSmartMeetingText(meetingText);
     const now = options.now || new Date();
     const meetingFormKind = options.meetingFormKind || '';
     const recurringDraft = meetingFormKind === 'single'
       ? null
-      : parseSmartRecurringMeetingText(raw, normalizedText, compactRaw, now);
+      : parseSmartRecurringMeetingText(meetingText, normalizedText, compactRaw, now);
     if (recurringDraft) return recurringDraft;
-    const dateRange = meetingFormKind === 'single' ? null : parseSmartMeetingDateRange(raw, now);
+    const dateRange = meetingFormKind === 'single' ? null : parseSmartMeetingDateRange(meetingText, now);
     if (meetingFormKind === 'single' && (/每(?:个)?(?:周|星期|礼拜)[一二三四五六日天1-7]/u.test(normalizedText) || parseSmartMeetingDateRange(raw, now))) {
       return { ok: false, message: '当前是“新增入口”单次会议，请打开“新增系统预排会议”后再粘贴长期日期或周期安排。' };
     }
-    const date = dateRange?.startDate || parseSmartMeetingDate(raw, now);
-    const startMinutes = parseSmartMeetingStartMinutes(raw);
+    const date = dateRange?.startDate || parseSmartMeetingDate(meetingText, now);
+    const startMinutes = parseSmartMeetingStartMinutes(meetingText);
     if (!date) return { ok: false, message: '没有识别到会议日期，例如 7.9 或 7月9日。' };
     if (!Number.isFinite(startMinutes)) return { ok: false, message: '没有识别到起始时间，例如 18:30。' };
 
-    const explicitEndMinutes = parseSmartMeetingEndMinutes(raw, startMinutes);
+    const explicitEndMinutes = parseSmartMeetingEndMinutes(meetingText, startMinutes);
     const durationMinutes = Number.isFinite(explicitEndMinutes)
       ? explicitEndMinutes - startMinutes
-      : parseSmartMeetingDurationMinutes(raw) || getDefaultSmartMeetingDurationMinutes();
+      : parseSmartMeetingDurationMinutes(meetingText) || getDefaultSmartMeetingDurationMinutes();
     const endMinutes = Number.isFinite(explicitEndMinutes) ? explicitEndMinutes : startMinutes + durationMinutes;
-    const teachers = parseSmartMeetingTeachers(raw, compactRaw);
-    const meetingMode = parseSmartMeetingMode(raw);
-    const campusInfo = parseSmartMeetingCampus(raw);
-    const meetingClassroomPrefixes = getSmartMeetingClassroomPrefixes(raw, meetingMode, campusInfo);
-    const baseMeetingName = parseSmartMeetingName(raw, compactRaw);
+    const teachers = parseSmartMeetingTeachers(meetingText, compactRaw);
+    const meetingMode = parseSmartMeetingMode(meetingText);
+    const campusInfo = parseSmartMeetingCampus(meetingText);
+    const meetingClassroomPrefixes = getSmartMeetingClassroomPrefixes(meetingText, meetingMode, campusInfo);
+    const baseMeetingName = parseSmartMeetingName(meetingText, compactRaw);
     const meetingName = appendZhangNingOfflineCampusToMeetingName(baseMeetingName, teachers, meetingMode, campusInfo);
     return buildSmartMeetingDraft({
       sourceKind: dateRange ? 'smart-date-range-meeting-text' : 'smart-meeting-text',
@@ -2651,6 +2689,16 @@
     }
     const dayOnlyMatch = source.match(/(?:^|[^\d])(\d{1,2})\s*(?:日|号)/u);
     if (dayOnlyMatch) return makeDateInput(now.getFullYear(), now.getMonth() + 1, Number(dayOnlyMatch[1]));
+    const weekdayMatch = source.match(/(下下|下|本|这)?(?:周|星期|礼拜)([一二三四五六日天])(?:[：:\s]*(?:上午|下午|晚上|晚间|中午|早上)?\s*)(?=\d|[零〇一二两三四五六七八九十])/u);
+    if (weekdayMatch) {
+      const weekday = '一二三四五六日'.indexOf(weekdayMatch[2].replace('天', '日'));
+      const today = (now.getDay() + 6) % 7;
+      const weekOffset = weekdayMatch[1] === '下下' ? 14 : weekdayMatch[1] === '下' ? 7 : 0;
+      let offset = weekday - today + weekOffset;
+      if (!weekdayMatch[1] && offset < 0) offset += 7;
+      const date = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset);
+      return makeDateInput(date.getFullYear(), date.getMonth() + 1, date.getDate());
+    }
     const relativeMatch = source.match(/(?:今天|明天|后天|大后天)/u);
     if (relativeMatch) {
       const dayOffset = getSmartMeetingRelativeDayOffset(relativeMatch[0]);
@@ -2743,7 +2791,7 @@
   }
 
   function findSmartMeetingClockMatches(text) {
-    const source = String(text || '');
+    const source = String(text || '').replace(/(?:周|星期|礼拜)[一二三四五六日天1-7]/gu, (value) => '＿'.repeat(value.length));
     const pattern = /(^|每(?:个)?(?:周|星期|礼拜)[一二三四五六日天1-7]|(?:周|星期|礼拜)[一二三四五六日天1-7]|[^\d零〇一二两三四五六七八九十])((?:[01]?\d|2[0-3]|[零〇一二两三四五六七八九十两]{1,3}))\s*([:：点时])\s*([0-5]?\d|[零〇一二两三四五六七八九十两]{1,3})?\s*(半|分)?(?!间)/gu;
     const matches = [];
     let match;
@@ -2806,8 +2854,10 @@
   function parseSmartMeetingTeachers(rawText, compactText) {
     const rawSource = String(rawText || '');
     const compactSource = String(compactText || rawText || '');
+    const occupyRequest = extractSmartMeetingTeacherOccupyRequest(rawSource);
     const matched = extractSmartMeetingTeacherSegment(rawSource)
       || extractSmartMeetingTeacherSegment(compactSource)
+      || occupyRequest?.teacher
       || extractSmartMeetingOccupyTeacherSegment(rawSource)
       || extractSmartMeetingOccupyTeacherSegment(compactSource)
       || extractSmartMeetingTeacherSuffixSegment(rawSource)
@@ -2822,6 +2872,11 @@
       || extractSmartMeetingTeacherAfterBracketSegment(compactSource)
       || extractSmartMeetingUnlabeledTeacherSegment(rawSource);
     return matched ? parsePastedTeacherNames(matched) : [];
+  }
+
+  function extractSmartMeetingTeacherOccupyRequest(text) {
+    const match = String(text || '').trim().match(/^(?:(?:辛苦|麻烦|请)(?:教务老师)?[，,]?\s*)?(?:(?:帮忙|帮我)?(?:给|帮))?\s*([\u4e00-\u9fa5A-Za-z]{2,8})老师\s*占空(?:一下|下)?\s*[:：]?\s*([\s\S]*)$/u);
+    return match ? { teacher: match[1], details: match[2] } : null;
   }
 
   function extractSmartMeetingTeacherSegment(text) {
@@ -3016,6 +3071,11 @@
   function parseSmartMeetingName(rawText, compactText) {
     const explicitName = parseSmartMeetingExplicitName(rawText) || parseSmartMeetingExplicitName(compactText);
     if (explicitName) return explicitName;
+    const occupyRequest = extractSmartMeetingTeacherOccupyRequest(rawText);
+    if (occupyRequest) {
+      const lesson = occupyRequest.details.match(/(?:^|[，,;；\n\r])\s*([\u4e00-\u9fa5A-Za-z]{2,8})上课(?=\s*(?:[，,;；。\n\r]|$))/u);
+      return lesson ? `${lesson[1]}占空` : '占空';
+    }
     const intentName = parseSmartMeetingIntentName(rawText) || parseSmartMeetingIntentName(compactText);
     if (intentName) return intentName;
     const standaloneName = parseSmartMeetingStandaloneName(rawText);
@@ -8129,6 +8189,10 @@
       {
         name: '会议新增页：名称和参会人分区解析',
         run: assertSelfTestSmartMeetingNameAttendeeIsolation
+      },
+      {
+        name: '会议占空：老师与事项分区、多条独立选择、星期日期及确认备注隔离',
+        run: assertSelfTestTeacherOccupyRequests
       }
     ];
 
@@ -8293,6 +8357,59 @@
     const unlabeledPriority = parseSmartMeetingTeachers('麻烦安排市场部会议，张宁和雪梨优先', '麻烦安排市场部会议，张宁和雪梨优先');
     if (unlabeledPriority.length) {
       throw new Error(`无参会人标签时不应从优先备注补人，实际：${unlabeledPriority.join(',')}`);
+    }
+  }
+
+  function assertSelfTestTeacherOccupyRequests() {
+    const raw = '辛苦季梦瑶老师占空下周一下午2:55~4点半，俞斯惟上课；\n万益玟老师占空：周二下午2点55-4点半，俞斯惟上课；\n已经和老师确认，今天下排课';
+    const now = new Date(2026, 11, 6, 9);
+    for (const meetingFormKind of ['single', 'recurring']) {
+      for (const text of [raw, raw.replace(/\n/gu, ''), raw.replace(/~/u, '\\~').replace(/\n/gu, '\\\n')]) {
+        const parsed = parseSmartMeetingText(text, { now, meetingFormKind });
+        if (parsed.ok || parsed.drafts?.length !== 2 || parsed.date || parsed.teachers) {
+          throw new Error(`多条占空不得合并成一条草稿：${JSON.stringify(parsed)}`);
+        }
+        parsed.drafts.forEach((draft, index) => {
+          const expected = {
+            ok: true,
+            sourceKind: 'smart-meeting-text',
+            meetingName: '俞斯惟占空',
+            date: index === 0 ? '2026-12-07' : '2026-12-08',
+            startTime: '14:55',
+            endTime: '16:30',
+            durationMinutes: 95,
+            timePeriod: '下午',
+            meetingMode: 'offline',
+            meetingCampus: '',
+            meetingClassroomPrefix: '',
+            teachers: [index === 0 ? '季梦瑶' : '万益玟'],
+            meetingClassroomPrefixes: []
+          };
+          for (const [key, value] of Object.entries(expected)) {
+            if (JSON.stringify(draft[key]) !== JSON.stringify(value)) throw new Error(`多条占空第 ${index + 1} 条 ${key} 错误：${JSON.stringify(draft)}`);
+          }
+        });
+      }
+    }
+    const single = parseSmartMeetingText('辛苦季梦瑶老师占空下周一下午2:55~4点半，俞斯惟上课；\n钱江线下小教室\n已经和老师确认，今天下排课', { now, meetingFormKind: 'single' });
+    if (!single.ok || single.meetingName !== '俞斯惟占空' || single.teachers.join(',') !== '季梦瑶'
+      || single.date !== '2026-12-07' || single.startTime !== '14:55' || single.endTime !== '16:30'
+      || single.durationMinutes !== 95 || single.meetingMode !== 'offline' || single.meetingCampus !== '钱江校区'
+      || single.meetingClassroomPrefixes.join(',') !== 'V') throw new Error(`单条占空应保留独立地点并排除确认日期：${JSON.stringify(single)}`);
+    const explicitName = parseSmartMeetingText('辛苦季梦瑶老师占空下周一下午2:55~4点半，俞斯惟上课\n会议名称：俞斯惟沟通', { now });
+    if (explicitName.meetingName !== '俞斯惟沟通' || explicitName.teachers.join(',') !== '季梦瑶') throw new Error('占空不应覆盖明确名称或把学生补为老师');
+    const screenshotRaw = '辛苦教务老师帮忙给夏苏老师占空：12/11\n周五：17:25-18:10，钱江校区';
+    const screenshot = parseSmartMeetingText(screenshotRaw, { now, meetingFormKind: 'single' });
+    const screenshotExpected = {
+      ok: true, meetingName: '占空', teachers: ['夏苏尚华'], date: '2026-12-11',
+      startTime: '17:25', endTime: '18:10', durationMinutes: 45, timePeriod: '下午',
+      meetingMode: 'offline', meetingCampus: '钱江校区', meetingClassroomPrefix: 'M', meetingClassroomPrefixes: ['M']
+    };
+    for (const [key, value] of Object.entries(screenshotExpected)) {
+      if (JSON.stringify(screenshot[key]) !== JSON.stringify(value)) throw new Error(`截图占空 ${key} 错误：${JSON.stringify(screenshot)}`);
+    }
+    for (const [text, date] of [['下周一', '2026-12-14'], ['周二', '2026-12-08'], ['下下周一', '2026-12-21']]) {
+      if (parseSmartMeetingDate(`${text}下午2:55`, new Date(2026, 11, 7)) !== date) throw new Error(`星期相对日期错误：${text}`);
     }
   }
 
