@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小蚁课表校区通勤核对助手
 // @namespace    local.codex.campus-commute-checker
-// @version      1.7.2
+// @version      1.7.4
 // @description  在小蚁教师课表页检查校区通勤冲突，并查找老师/督导共同空档
 // @match        https://www.antiedu.tech/*
 // @downloadURL  https://raw.githubusercontent.com/jiaowu-tools/academictools/main/campus-commute-checker.user.js
@@ -15,7 +15,7 @@
 
   // Version rule: keep this value in sync with @version above.
   // x.y.9 -> x.y.10 -> x.(y+1).0; when y=10 and z+1>10, roll to (x+1).0.0.
-  const SCRIPT_VERSION = '1.7.2';
+  const SCRIPT_VERSION = '1.7.4';
   const PANEL_POSITION_STORAGE_KEY = 'campus-commute-checker.panelPosition';
   const DRAFT_NOTE_POSITION_STORAGE_KEY = 'campus-commute-checker.draftNotePosition';
   const DRAFT_MODAL_POSITION_STORAGE_KEY = 'campus-commute-checker.draftModalPosition';
@@ -8079,6 +8079,10 @@
         run: assertSelfTestMeetingSupervisorShiftDisplay
       },
       {
+        name: '排会议：已有会议挡通勤时列出协调建议，真实课程仍不可取消',
+        run: assertSelfTestMeetingCommuteCoordination
+      },
+      {
         name: '排会议：面试协调候选与直接空档分离，保留课程和通勤限制',
         run: assertSelfTestInterviewCoordination
       },
@@ -9893,6 +9897,80 @@
     }
   }
 
+  function assertSelfTestMeetingCommuteCoordination() {
+    const date = '2027-01-12';
+    const settings = {
+      dates: [date], durationMinutes: 45, meetingMode: 'any',
+      windowStartMinutes: 540, windowEndMinutes: 1090,
+      excludedRanges: CONFIG.meetingExcludedRanges.slice()
+    };
+    // 按截图结构模拟：钱江课、全体例会、临平课；例会与14:55候选不重叠但挡住通勤。
+    const rows = [
+      ['丁晨霞', 795, 840, '杜伟豪 阅读A', '#FB5757', '钱江校区'],
+      ['丁晨霞', 845, 890, '杜伟豪 阅读A', '#FB5757', '钱江校区'],
+      ['丁晨霞', 995, 1025, '小蚁全体例会', '#FFAFDE', '城建校区'],
+      ['丁晨霞', 1045, 1090, '许馨芮 阅读A', '#31D580', '临平校区'],
+      ['季梦瑶', 640, 735, '低龄组教研会', '#FFAFDE', '城建校区'],
+      ['季梦瑶', 995, 1040, '胡舒霖 语法写作', '#31D580', '临平校区'],
+      ['季梦瑶', 1045, 1090, '胡舒霖 语法写作', '#31D580', '临平校区']
+    ];
+    const events = rows.map(([teacher, startMinutes, endMinutes, text, hex, courseCampus], index) => makeSelfTestCourseEvent({
+      date, key: `jan12-coordination-${index}`, teacher, startMinutes, endMinutes, text, hex, courseCampus,
+      type: hex === '#FFAFDE' ? 'online' : 'real', campus: hex === '#FFAFDE' ? '线上' : courseCampus
+    }));
+    const teachers = ['丁晨霞', '季梦瑶'];
+    const original = JSON.stringify(events);
+    ['any', 'online'].forEach((meetingMode) => {
+      const mode = { ...settings, meetingMode };
+      const direct = mergeDisplayMeetingSlots(expandMeetingModeSettings(mode)
+        .flatMap((item) => buildFullMeetingSlots(events, teachers, item)), events, teachers, mode);
+      if (direct.some((slot) => slot.startMinutes <= 895 && slot.endMinutes >= 940)) {
+        throw new Error('已有例会挡通勤时，14:55-15:40不能显示为直接可排');
+      }
+      const suggestions = buildMeetingCoordinationSlots(events, teachers, mode, direct);
+      const target = suggestions.find((slot) => slot.startMinutes <= 895 && slot.endMinutes >= 940);
+      if (!target || target.date !== date || target.coordinationEvents.length !== 1
+        || target.coordinationEvents[0].teacher !== '丁晨霞' || target.coordinationEvents[0].text !== '小蚁全体例会'
+        || target.coordinationEvents[0].startMinutes !== 995 || target.coordinationEvents[0].endMinutes !== 1025) {
+        throw new Error(`${meetingMode} 应列出14:55候选及需协调的丁晨霞16:35-17:05小蚁全体例会`);
+      }
+      const retained = events.filter((event) => !target.coordinationEvents.includes(event));
+      const exact = { ...mode, windowStartMinutes: 895, windowEndMinutes: 940 };
+      if (!expandMeetingModeSettings(exact).some((item) => buildFullMeetingSlots(retained, teachers, item).length)) {
+        throw new Error('按建议移除例会后，真实课程之间仍须有完整60分钟通勤');
+      }
+      const previousDocument = globalThis.document;
+      const result = { innerHTML: '', querySelectorAll: () => [] };
+      globalThis.document = { getElementById: (id) => id === 'ccheck-meeting-results' ? result : null };
+      try {
+        renderFullMeetingSlots([target], teachers, mode);
+        if (!result.innerHTML.includes('协调后可排') || !result.innerHTML.includes('丁晨霞')
+          || !result.innerHTML.includes('16:35-17:05 小蚁全体例会') || !result.innerHTML.includes('由你们决定')
+          || !result.innerHTML.includes('完整通勤') || result.innerHTML.includes('data-meeting-draft=')) {
+          throw new Error('协调建议须展示原会议、人名、时间、人工决定和通勤提示');
+        }
+      } finally {
+        if (previousDocument === undefined) delete globalThis.document;
+        else globalThis.document = previousDocument;
+      }
+    });
+    const blockedVariants = [
+      events.map((event) => event.teacher === '丁晨霞' && event.startMinutes === 1045
+        ? { ...event, startMinutes: 945, endMinutes: 990 } : event),
+      events.concat(makeSelfTestCourseEvent({ date, teacher: '季梦瑶', text: '真实课程',
+        hex: '#31D580', campus: '临平校区', startMinutes: 895, endMinutes: 940 })),
+      events.concat(makeSelfTestCourseEvent({ date, teacher: '季梦瑶', text: '请假',
+        type: 'dayOff', hex: '#FFAFDE', startMinutes: 895, endMinutes: 940 }))
+    ];
+    blockedVariants.forEach((variant) => {
+      const suggestions = buildMeetingCoordinationSlots(variant, teachers, settings, []);
+      if (suggestions.some((slot) => slot.startMinutes <= 895 && slot.endMinutes >= 940)) {
+        throw new Error('取消全部会议后仍不够通勤、仍有真实课程或请假时不得建议可排');
+      }
+    });
+    if (JSON.stringify(events) !== original) throw new Error('协调建议不得自动取消或修改任何原始会议');
+  }
+
   function assertSelfTestInterviewCoordination() {
     const date = '2026-11-02';
     const settings = {
@@ -9914,7 +9992,7 @@
       { events: [interview, secondInterview, otherInterview], start: 945, expected: 2 },
       { events: [interview, course], start: 945, expected: 0 },
       { events: [otherInterview], start: 945, expected: 0 },
-      { events: [{ ...interview, text: '业务例会' }], start: 945, expected: 0 },
+      { events: [{ ...interview, text: '业务例会' }], start: 945, expected: 1 },
       { events: tight, start: 845, expected: 0 },
       { events: [{ ...interview, startMinutes: 750, endMinutes: 795 }], start: 750, expected: 0 },
       { events: [interview], start: 945, expected: 1, meetingMode: 'offline' }
@@ -9925,7 +10003,7 @@
       const original = JSON.stringify(item.events);
       const direct = mergeDisplayMeetingSlots(expandMeetingModeSettings(caseSettings)
         .flatMap((mode) => buildFullMeetingSlots(item.events, teachers, mode)), item.events, teachers, caseSettings);
-      const coordinated = buildInterviewCoordinationSlots(item.events, teachers, caseSettings, direct);
+      const coordinated = buildMeetingCoordinationSlots(item.events, teachers, caseSettings, direct);
       const target = coordinated.find((slot) => slot.startMinutes <= item.start && slot.endMinutes >= item.start + 45);
       if ((target?.coordinationEvents.length || 0) !== item.expected) {
         throw new Error(`面试协调判定错误：${item.start}，预期 ${item.expected} 个需协调面试，实际 ${target?.coordinationEvents.length || 0}`);
@@ -13441,67 +13519,13 @@
   }
 
   async function findMeetingSlots(options = {}) {
-    const events = Array.isArray(state.lastEvents) ? state.lastEvents : [];
-    const includeSupervisors = isMeetingSupervisorIncluded();
-    if (!events.length && !includeSupervisors) {
-      renderMeetingMessage('还没有扫描结果，先点“全表扫描”或“扫当前可见”。');
-      setStatus('共同空档需要先扫描课表。');
+    if (!options.skipSystemDateSearch) {
+      const nameInput = document.getElementById('ccheck-meeting-teacher-query');
+      if (nameInput && !nameInput.value.trim()) syncMeetingTeacherQueryFromSelection();
+      await queryMeetingSlotsByName();
       return;
     }
-
-    const teachers = Array.from(state.meetingPlanner.selectedTeachers).filter(Boolean);
-    if (!teachers.length && !includeSupervisors) {
-      renderMeetingMessage('请先勾选需要参加会议的老师。');
-      setStatus('共同空档需要先选择老师。');
-      return;
-    }
-
-    if (teachers.length && !options.skipSystemDateSearch) {
-      const synced = await syncMeetingDateSearchAndScan(teachers);
-      if (!synced) return;
-    }
-
     renderMeetingSlotsFromCurrentScan();
-  }
-
-  async function syncMeetingDateSearchAndScan(teachersBeforeSearch = []) {
-    const dateRange = readMeetingDateRangeForSystemSearch();
-    if (!dateRange) {
-      renderMeetingMessage('请先选择开始日期和结束日期。');
-      setStatus('查找空档需要先选择日期范围。');
-      return false;
-    }
-
-    setButtonsDisabled(true);
-    try {
-      renderMeetingMessage('正在按当前日期范围刷新系统课表，老师选择保持不变。');
-      setStatus(`正在同步系统日期：${dateRange.startDate} 至 ${dateRange.endDate}。`);
-      const searchResult = await applyScheduleDateFiltersAndSearch(dateRange);
-      if (!searchResult.ok) {
-        renderMeetingMessage(searchResult.message);
-        setStatus(searchResult.message);
-        return false;
-      }
-
-      await scanAll();
-      const refreshedEvents = Array.isArray(state.lastEvents) ? state.lastEvents : [];
-      if (!refreshedEvents.length) {
-        renderMeetingMessage('系统搜索后仍没有扫描结果，请确认当前老师和日期范围内有课表数据。');
-        setStatus('查找空档没有可用课表数据。');
-        return false;
-      }
-      const matchResult = matchMeetingTeachers(teachersBeforeSearch, getMeetingTeachers(refreshedEvents));
-      selectOnlyMeetingTeachers(matchResult.matched);
-      if (matchResult.missed.length) {
-        const matchedText = matchResult.matched.length ? `已保留：${matchResult.matched.join('、')}；` : '';
-        renderMeetingMessage(`${matchedText}刷新后未匹配到：${matchResult.missed.join('、')}。请确认系统当前老师筛选仍包含这些老师。`);
-        setStatus(`刷新后未匹配到 ${matchResult.missed.length} 位原已选老师。`);
-        return false;
-      }
-      return true;
-    } finally {
-      setButtonsDisabled(false);
-    }
   }
 
   function renderMeetingSlotsFromCurrentScan(teachers) {
@@ -13538,7 +13562,7 @@
       selectedParticipants,
       settings
     );
-    const coordinationSlots = buildInterviewCoordinationSlots(plannerEvents, selectedParticipants, settings, slots);
+    const coordinationSlots = buildMeetingCoordinationSlots(plannerEvents, selectedParticipants, settings, slots);
     if (slots.length || coordinationSlots.length) {
       renderFullMeetingSlots(slots.concat(coordinationSlots), selectedParticipants, settings);
       const supervisorText = supervisorMerge.supervisors.length
@@ -14139,21 +14163,24 @@
     return startA < endB && endA > startB;
   }
 
-  function buildInterviewCoordinationSlots(events, teachers, settings, directSlots) {
+  function buildMeetingCoordinationSlots(events, teachers, settings, directSlots) {
     const teacherSet = new Set(teachers);
-    const interviews = events.filter((event) => teacherSet.has(event.teacher)
-      && String(event.text || '').includes('面试') && isFiniteMeetingTime(event));
-    if (!interviews.length) return [];
-    const interviewSet = new Set(interviews);
-    const fixedEvents = events.filter((event) => !interviewSet.has(event));
+    const adjustableEvents = events.filter((event) => teacherSet.has(event.teacher)
+      && isFiniteMeetingTime(event) && event.type !== 'dayOff' && event.type !== 'supervisorUnavailable'
+      && !isNoCourseDayOffEvent(event) && !isUnavailableLeaveText(event.text)
+      && (String(event.text || '').includes('面试') || event.isMeeting
+        || (!getColorRealCampus(event) && CONFIG.onlineByColor[normalizeHex(event.hex)])));
+    if (!adjustableEvents.length) return [];
+    const adjustableSet = new Set(adjustableEvents);
+    const fixedEvents = events.filter((event) => !adjustableSet.has(event));
     const modeSettings = { ...settings, meetingMode: settings.meetingMode === 'offline' ? 'offline' : 'online' };
     const relaxedSlots = mergeDisplayMeetingSlots(
       buildFullMeetingSlots(fixedEvents, teachers, modeSettings), fixedEvents, teachers, settings
     );
     const grouped = new Map();
     relaxedSlots.forEach((slot) => {
-      const dateInterviews = interviews.filter((event) => event.date === slot.date);
-      if (!dateInterviews.length) return;
+      const dateAdjustableEvents = adjustableEvents.filter((event) => event.date === slot.date);
+      if (!dateAdjustableEvents.length) return;
       for (let start = Math.ceil(slot.startMinutes / 5) * 5; start + settings.durationMinutes <= slot.endMinutes; start += 5) {
         const end = start + settings.durationMinutes;
         if (directSlots.some((direct) => direct.date === slot.date && direct.startMinutes <= start && direct.endMinutes >= end)) continue;
@@ -14162,7 +14189,7 @@
           .some((candidate) => candidate.startMinutes <= start && candidate.endMinutes >= end)) continue;
         let restoredEvents = fixedEvents;
         const coordinationEvents = [];
-        dateInterviews.forEach((event) => {
+        dateAdjustableEvents.forEach((event) => {
           const candidateEvents = restoredEvents.concat(event);
           if (buildFullMeetingSlots(candidateEvents, teachers, candidateSettings)
             .some((candidate) => candidate.startMinutes <= start && candidate.endMinutes >= end)) {
@@ -14172,7 +14199,7 @@
           }
         });
         if (!coordinationEvents.length) continue;
-        const signature = `${slot.date}|${coordinationEvents.map((event) => interviews.indexOf(event)).join(',')}`;
+        const signature = `${slot.date}|${coordinationEvents.map((event) => adjustableEvents.indexOf(event)).join(',')}`;
         if (!grouped.has(signature)) grouped.set(signature, new Map());
         grouped.get(signature).set(start, { ...slot, startMinutes: start, endMinutes: end, coordinationEvents });
       }
@@ -14197,7 +14224,7 @@
     if (!result) return;
     result.innerHTML = `
       <span class="ccheck-muted">直接可排 ${slots.filter((slot) => !slot.coordinationEvents?.length).length} 段；协调后可排 ${slots.filter((slot) => slot.coordinationEvents?.length).length} 段。</span>
-      ${slots.some((slot) => slot.coordinationEvents?.length) ? '<div class="ccheck-muted">名称含“面试”的占用可尝试沟通调整；黄色时段需先协调成功。</div>' : ''}
+      ${slots.some((slot) => slot.coordinationEvents?.length) ? '<div class="ccheck-muted">黄色时段需协调以下会议或面试，由你们决定是否取消或挪动；调整后仍须留足完整通勤时间。</div>' : ''}
       ${slots.map((slot, index) => `
         <div class="ccheck-slot-card${slot.coordinationEvents?.length ? ' ccheck-slot-coordination' : ''}">
           <div class="ccheck-slot-title">
@@ -14207,11 +14234,11 @@
             </span>
             <span>${formatMinutes(slot.startMinutes)}-${formatMinutes(slot.endMinutes)}</span>
           </div>
-          <div class="ccheck-muted">${slot.coordinationEvents?.length ? '协调后可排（需先调整面试）' : '直接可排'}</div>
+          <div class="ccheck-muted">${slot.coordinationEvents?.length ? '协调后可排（需先调整会议或面试）' : '直接可排'}</div>
           ${slot.coordinationEvents?.length ? `<div class="ccheck-muted">${slot.coordinationEvents.map((event) => escapeHtml(`${event.teacher}：${formatMinutes(event.startMinutes)}-${formatMinutes(event.endMinutes)} ${event.text}`)).join('<br>')}</div>` : ''}
           <div class="ccheck-slot-actions">
             <button class="ccheck-locate" type="button" data-meeting-locate="${index}">${slot.coordinationEvents?.length ? '定位待协调' : '定位可排'}</button>
-            ${slot.coordinationEvents?.length ? '<small class="ccheck-muted">面试调整后，请重新扫描确认。</small>' : `<button class="ccheck-locate" type="button" data-meeting-draft="${index}">排会议草稿</button>`}
+            ${slot.coordinationEvents?.length ? '<small class="ccheck-muted">由你们决定是否取消或挪动，调整后请重新扫描确认。</small>' : `<button class="ccheck-locate" type="button" data-meeting-draft="${index}">排会议草稿</button>`}
           </div>
         </div>
       `).join('')}
@@ -14411,7 +14438,7 @@
     }
 
     const marked = markVisibleMeetingSlot(teachers, slot, settings);
-    const availability = slot.coordinationEvents?.length ? '协调后可排，须先调整面试' : '可排';
+    const availability = slot.coordinationEvents?.length ? '协调后可排，须先调整会议或面试' : '可排';
     setStatus(marked
       ? `已定位 ${slot.date} ${formatMinutes(slot.startMinutes)}-${formatMinutes(slot.endMinutes)}（${availability}），标记 ${marked} 位可见老师。`
       : `已尝试定位 ${slot.date} ${formatMinutes(slot.startMinutes)}-${formatMinutes(slot.endMinutes)}，当前可见区没有匹配老师。`);
@@ -14636,7 +14663,7 @@
     const height = Math.max(8, Math.min(maxHeight - top, endOffset - startOffset));
     const marker = document.createElement('div');
     marker.className = 'ccheck-meeting-mark';
-    marker.title = `${slot.coordinationEvents?.length ? '协调后可排（需先调整面试）' : '可排时间'} ${formatMinutes(slot.startMinutes)}-${formatMinutes(slot.endMinutes)}`;
+    marker.title = `${slot.coordinationEvents?.length ? '协调后可排（需先调整会议或面试）' : '可排时间'} ${formatMinutes(slot.startMinutes)}-${formatMinutes(slot.endMinutes)}`;
     if (slot.coordinationEvents?.length) {
       marker.style.background = 'rgba(245, 158, 11, 0.15)';
       marker.style.borderColor = '#f59e0b';
