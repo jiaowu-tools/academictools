@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小蚁课表校区通勤核对助手
 // @namespace    local.codex.campus-commute-checker
-// @version      1.7.7
+// @version      1.7.8
 // @description  在小蚁教师课表页检查校区通勤冲突，并查找老师/督导共同空档
 // @match        https://www.antiedu.tech/*
 // @downloadURL  https://raw.githubusercontent.com/jiaowu-tools/academictools/main/campus-commute-checker.user.js
@@ -15,7 +15,7 @@
 
   // Version rule: keep this value in sync with @version above.
   // x.y.9 -> x.y.10 -> x.(y+1).0; when y=10 and z+1>10, roll to (x+1).0.0.
-  const SCRIPT_VERSION = '1.7.7';
+  const SCRIPT_VERSION = '1.7.8';
   const PANEL_POSITION_STORAGE_KEY = 'campus-commute-checker.panelPosition';
   const DRAFT_NOTE_POSITION_STORAGE_KEY = 'campus-commute-checker.draftNotePosition';
   const DRAFT_MODAL_POSITION_STORAGE_KEY = 'campus-commute-checker.draftModalPosition';
@@ -6531,8 +6531,14 @@
           clearTimeout(timer);channel.close();
           port.postMessage(data);
         };
+        port.postMessage({stage:'已选择申请，等待工作台加载'});
         button.click();
-        setTimeout(()=>window.removeEventListener('message',connect),60000);
+        const watch=setInterval(()=>{
+          if(location.pathname!=='/workbench')return;
+          clearInterval(watch);
+          initStudentWorkbench();
+        },300);
+        setTimeout(()=>{clearInterval(watch);window.removeEventListener('message',connect);},60000);
       };
     }
     box.oncancel=()=>{box.remove();port.postMessage({error:'已取消选择'});};
@@ -6542,10 +6548,12 @@
   function initStudentWorkbench(){
     if(location.pathname!=='/workbench'||!window.opener)return;
     const startRead=e=>{
-      if(e.origin!==location.origin||e.source!==window.opener||e.data?.kind!=='edu-workbench-start')return;
+      if(e.source!==window.opener||e.data?.kind!=='edu-workbench-start')return;
+      const direct=['file://','null'].includes(e.origin)&&e.ports[0];
+      if(!direct&&(e.origin!==location.origin||!e.data.id))return;
       window.removeEventListener('message',startRead);
       const link=e.data;
-      const channel=new BroadcastChannel(link.id);
+      const channel=direct||new BroadcastChannel(link.id);
       let attempts=0;
       const timer=setInterval(()=>{
         const modal=Array.from(document.querySelectorAll('.el-message-box,.el-dialog')).find(el=>el.getClientRects().length);
@@ -6557,13 +6565,20 @@
         const request=side&&!modal&&parseWorkbench(side.innerText);
         if(++attempts<200&&(!request||attempts<8))return;
         clearInterval(timer);
-        if(request&&confirm('将 '+request.code+' 的排课要求及 '+request.items.length+' 科课量返回发起查询的本机工具集？'))channel.postMessage({request});
+        if(request&&confirm('将 '+request.code+' 的排课要求及 '+request.items.length+' 科课量返回发起查询的本机工具集？')){
+          channel.postMessage({request});
+          const notice=document.createElement('div');
+          notice.style.cssText='position:fixed;top:12px;left:50%;transform:translateX(-50%);background:#175942;color:white;padding:10px 18px;z-index:99999';
+          notice.textContent='已发送 '+request.items.length+' 科 · 请切回教务工具集核对';
+          document.body.append(notice);
+          setTimeout(()=>notice.remove(),12000);
+        }
         else channel.postMessage({error:'未返回需求，请核对工作台科目与进度'});
         channel.close();
       },200);
     };
     window.addEventListener('message',startRead);
-    window.opener.postMessage('edu-workbench-ready',location.origin);
+    window.opener.postMessage('edu-workbench-ready','*');
   }
   if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',initStudentWorkbench,{once:true});
   else initStudentWorkbench();
