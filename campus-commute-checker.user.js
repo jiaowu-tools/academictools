@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小蚁课表校区通勤核对助手
 // @namespace    local.codex.campus-commute-checker
-// @version      1.7.9
+// @version      1.7.10
 // @description  在小蚁教师课表页检查校区通勤冲突，并查找老师/督导共同空档
 // @match        https://www.antiedu.tech/*
 // @downloadURL  https://raw.githubusercontent.com/jiaowu-tools/academictools/main/campus-commute-checker.user.js
@@ -15,7 +15,7 @@
 
   // Version rule: keep this value in sync with @version above.
   // x.y.9 -> x.y.10 -> x.(y+1).0; when y=10 and z+1>10, roll to (x+1).0.0.
-  const SCRIPT_VERSION = '1.7.9';
+  const SCRIPT_VERSION = '1.7.10';
   const PANEL_POSITION_STORAGE_KEY = 'campus-commute-checker.panelPosition';
   const DRAFT_NOTE_POSITION_STORAGE_KEY = 'campus-commute-checker.draftNotePosition';
   const DRAFT_MODAL_POSITION_STORAGE_KEY = 'campus-commute-checker.draftModalPosition';
@@ -6742,16 +6742,22 @@
         for (const block of blocks) {
           const style = getComputedStyle(block);
           const rect = block.getBoundingClientRect();
+          // 小蚁在日期格中还会渲染没有位置、透明且高度为零的占位元素。
+          if (!block.style.top && !block.style.height && !rect.height && !block.innerText.trim()
+              && ['rgba(0, 0, 0, 0)','transparent'].includes(style.backgroundColor)) continue;
           const top = parseCssNumber(style.top,rect.y-cell.getBoundingClientRect().y);
           const height = parseCssNumber(style.height,rect.height);
           const start = Math.floor(baseMinutes+top*minutesPerPixel+0.001);
           const end = Math.ceil(baseMinutes+(top+height)*minutesPerPixel-0.001);
           const color = classifyColor(rgbToHex(style.backgroundColor));
           const campus = color.type==='online' ? '线上' : color.campus || '未知';
-          if (!(start>=0 && start<end && end<=1440)) throw Error(name+' '+date+' 色块时间异常');
+          if (!(start>=0 && start<end && end<=1440)) {
+            events.push({start:0,end:1440,campus:'时间待核'});
+            break;
+          }
           events.push({start,end,campus});
         }
-        if (!rest && !events.length && textOf(cell).trim()) throw Error(name+' '+date+' 有未识别标记，请核实');
+        if (!rest && !events.length && cell.innerText.trim()) events.push({start:0,end:1440,campus:'标记待核'});
         return {date,rest,events};
       });
       teachers.push({name,days});
