@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小蚁课表校区通勤核对助手
 // @namespace    local.codex.campus-commute-checker
-// @version      1.7.5
+// @version      1.7.6
 // @description  在小蚁教师课表页检查校区通勤冲突，并查找老师/督导共同空档
 // @match        https://www.antiedu.tech/*
 // @downloadURL  https://raw.githubusercontent.com/jiaowu-tools/academictools/main/campus-commute-checker.user.js
@@ -15,7 +15,7 @@
 
   // Version rule: keep this value in sync with @version above.
   // x.y.9 -> x.y.10 -> x.(y+1).0; when y=10 and z+1>10, roll to (x+1).0.0.
-  const SCRIPT_VERSION = '1.7.5';
+  const SCRIPT_VERSION = '1.7.6';
   const PANEL_POSITION_STORAGE_KEY = 'campus-commute-checker.panelPosition';
   const DRAFT_NOTE_POSITION_STORAGE_KEY = 'campus-commute-checker.draftNotePosition';
   const DRAFT_MODAL_POSITION_STORAGE_KEY = 'campus-commute-checker.draftModalPosition';
@@ -6453,6 +6453,75 @@
 
   function escapeRegExp(value) {
     return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  async function collectStudentSchedule(name) {
+    const active=()=>location.pathname==='/curriculum/index';
+    const idle=()=>!Array.from(document.querySelectorAll('.el-loading-mask')).some(el=>el.getClientRects().length);
+    const wait=async check=>{
+      for(let i=0;i<150&&active();i++){
+        if(check())return;
+        await sleep(100);
+      }
+      throw Error('课表加载不完整，请重试');
+    };
+    const input=()=>document.querySelector('input[placeholder="请输入内容"]');
+    const button=()=>Array.from(document.querySelectorAll('button')).find(b=>b.innerText.trim()==='搜索');
+    const total=()=>Number(document.querySelector('.el-pagination__total')?.innerText.match(/\d+/)?.[0]);
+    const rows=()=>Array.from(document.querySelectorAll('.el-table__body-wrapper tbody tr'));
+    const page=()=>Number(document.querySelector('.el-pager .active')?.innerText||1);
+    await wait(()=>input()&&button()&&Number.isFinite(total())&&idle());
+    if(![...document.querySelectorAll('input')].some(el=>el.value==='学生名称')||
+      [...document.querySelectorAll('input[placeholder="开始日期"],input[placeholder="结束日期"]')].some(el=>el.value))throw Error('请核实查询类型和日期筛选');
+    input().value=name;
+    input().dispatchEvent(new Event('input',{bubbles:true}));
+    await sleep(100);
+    const read=()=>rows().map(r=>Array.from(r.cells,c=>c.innerText.trim()));
+    const headers=Array.from(document.querySelectorAll('.el-table__header-wrapper th'),c=>c.innerText.trim());
+    const item=(r,k)=>r[headers.indexOf(k)];
+    const minute=s=>/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(s)?Number(s.slice(0,2))*60+Number(s.slice(3)):NaN;
+    const result=[];
+    let expected;
+    for(let n=1;n<=200;n++){
+      const before=JSON.stringify(read()),count=total();
+      const trigger=n===1?button():document.querySelector('.el-pagination .btn-next');
+      if(!trigger||trigger.disabled)throw Error('分页读取不完整');
+      trigger.click();
+      await wait(()=>idle()&&page()===n&&(total()!==count||JSON.stringify(read())!==before));
+      if(input().value!==name||!total())throw Error('未查到已排课程，请人工核对');
+      expected??=total();
+      const batch=read();
+      if(total()!==expected||!batch.length||expected>2000)throw Error('查询结果异常，请核实姓名');
+      for(const row of batch){
+        if(item(row,'姓名')!==name)throw Error('存在其他姓名，请核对查询结果');
+        const date=item(row,'上课日期'),start=minute(item(row,'起始时间')),end=minute(item(row,'结束时间'));
+        if(!isIsoDate(date)||!(end>start))throw Error('学生课表时间异常');
+        const campus=/线上|网课/.test(item(row,'课程形式'))?'线上':item(row,'校区')||'未知';
+        result.push({date,start,end,campus});
+      }
+      if(result.length===expected)return result;
+      if(result.length>expected)break;
+    }
+    throw Error('学生课表未完整读取');
+  }
+
+  if(window.opener&&location.pathname==='/curriculum/index'){
+    const onRequest=async e=>{
+      if(e.source!==window.opener||!['file://','null'].includes(e.origin)||e.data?.kind!=='edu-student-find'||!e.ports[0])return;
+      window.removeEventListener('message',onRequest);
+      const port=e.ports[0],name=e.data.name;
+      if(typeof name!=='string'||!name.trim()||name.length>60)return;
+      try{
+        if(!confirm('请确认本次查询由你在本机教务工具集发起。查询 '+name+' 的课表？'))throw Error('已取消查询');
+        const rows=await collectStudentSchedule(name);
+        if(!confirm('请核实 '+name+' 的 '+rows.length+' 条课程均属同一学生。仅将日期、时间、校区返回发起查询的本地窗口？'))throw Error('未确认学生身份');
+        port.postMessage({rows});
+        alert('已返回本机智能排课，可切回工具集。');
+      }catch(err){port.postMessage({error:err.message});}
+      finally{port.close();}
+    };
+    window.addEventListener('message',onRequest);
+    window.opener.postMessage('edu-student-ready','*');
   }
 
   function readPlanSchedule() {
