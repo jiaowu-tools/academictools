@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小蚁课表校区通勤核对助手
 // @namespace    local.codex.campus-commute-checker
-// @version      1.7.6
+// @version      1.7.7
 // @description  在小蚁教师课表页检查校区通勤冲突，并查找老师/督导共同空档
 // @match        https://www.antiedu.tech/*
 // @downloadURL  https://raw.githubusercontent.com/jiaowu-tools/academictools/main/campus-commute-checker.user.js
@@ -15,7 +15,7 @@
 
   // Version rule: keep this value in sync with @version above.
   // x.y.9 -> x.y.10 -> x.(y+1).0; when y=10 and z+1>10, roll to (x+1).0.0.
-  const SCRIPT_VERSION = '1.7.6';
+  const SCRIPT_VERSION = '1.7.7';
   const PANEL_POSITION_STORAGE_KEY = 'campus-commute-checker.panelPosition';
   const DRAFT_NOTE_POSITION_STORAGE_KEY = 'campus-commute-checker.draftNotePosition';
   const DRAFT_MODAL_POSITION_STORAGE_KEY = 'campus-commute-checker.draftModalPosition';
@@ -6453,6 +6453,130 @@
 
   function escapeRegExp(value) {
     return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function parseWorkbench(text){
+    const lines=text.split(/\n+/).map(s=>s.trim()).filter(Boolean);
+    const first=lines.findIndex(s=>/校区|线上/.test(s)&&/[｜|]/.test(s));
+    const split=lines.findIndex(s=>/^班级特点[：:]/.test(s));
+    const progress=lines.indexOf('排课进度');
+    if(first<1||split<=first||progress<=split)return null;
+    const [campus,form]=lines[first].split(/[｜|]/).map(s=>s.trim());
+    const dates=lines[first+1].match(/\d{4}-\d\d-\d\d/g);
+    if(dates?.length!==2)return null;
+    const items=[];
+    for(const line of lines.slice(split+1,progress)){
+      if(!/[｜|]/.test(line))continue;
+      const [course,hours,teacher]=line.split(/[｜|]/).map(s=>s.trim());
+      const i=lines.findIndex((s,n)=>n>progress&&s.replace(/\s*[（(][单双][）)]$/,'')===course);
+      const parts=lines[i+1]?.match(/^(\d+)\s*\/\s*(\d+)$/);
+      if(!course||!Number.isInteger(+hours)||i<0||!parts||+parts[2]!==+hours||+parts[1]>+hours||items.some(x=>x.course===course))return null;
+      items.push({course,hours:+hours,done:+parts[1],teacher});
+    }
+    if(!items.length||items.length!==lines.slice(progress+1).filter(s=>/^\d+\s*\/\s*\d+$/.test(s)).length)return null;
+    return {code:lines[first-1],campus,form,dates,items,note:lines.slice(first+2,split).filter(s=>s!=='非班课').join('\n')};
+  }
+
+  async function searchPending(name,port){
+    const visible=s=>Array.from(document.querySelectorAll(s)).filter(el=>el.getClientRects().length);
+    const wait=async test=>{
+      for(let i=0;i<150&&location.pathname==='/teaching/pending';i++){
+        const value=test();
+        if(value)return value;
+        await sleep(100);
+      }
+      throw Error('未能核实搜索结果，请检查小蚁登录和待排列表');
+    };
+    const input=await wait(()=>visible('input[placeholder="请输入内容"]')[0]);
+    const type=visible('input[placeholder="请选择"]')[0];
+    if(type.value!=='学生名称'){
+      type.click();
+      (await wait(()=>visible('.el-select-dropdown__item').find(el=>el.innerText.trim()==='学生名称'))).click();
+    }
+    await wait(()=>type.value==='学生名称');
+    input.value=name;
+    input.dispatchEvent(new Event('input',{bubbles:true}));
+    await sleep(100);
+    const list=()=>visible('.list .item');
+    const before=list().map(el=>el.innerText).join('');
+    visible('button').find(el=>el.innerText.trim()==='搜索').click();
+    await wait(()=>input.value===name&&!visible('.el-loading-mask').length&&list().length&&list().map(el=>el.innerText).join('')!==before);
+    const matches=list().filter(el=>el.innerText.includes('一人班')&&
+      Array.from(el.innerText.matchAll(/[（(]([^（）()]+)[）)]/g)).some(m=>m[1].trim()===name))
+      .map(el=>[el,Array.from(el.querySelectorAll('button')).find(b=>b.innerText.trim()==='已审未排'&&!b.disabled&&b.classList.contains('el-button--primary'))])
+      .filter(pair=>pair[1]);
+    if(!matches.length)throw Error('当前页无该姓名可进入的已审未排一人班');
+    const box=document.createElement('dialog');
+    box.style.cssText='max-width:640px;padding:20px;border:1px solid #abc;border-radius:8px';
+    box.textContent='确认待排申请 · '+name;
+    document.body.append(box);
+    for(const [el,button] of matches){
+      const choice=document.createElement('button');
+      choice.textContent=el.innerText.split('驳回')[0];
+      choice.style.cssText='display:block;padding:12px;margin:10px 0;white-space:pre-line;text-align:left';
+      box.append(choice);
+      choice.onclick=()=>{
+        box.remove();
+        if(!button.isConnected||button.disabled||input.value!==name||!el.innerText.startsWith(choice.textContent))return port.postMessage({error:'申请发生变化，请重查'});
+        const id=crypto.randomUUID();
+        const connect=event=>{
+          if(event.origin!==location.origin||event.data!=='edu-workbench-ready'||event.source?.opener!==window||event.source.location.pathname!=='/workbench')return;
+          window.removeEventListener('message',connect);
+          event.source.postMessage({kind:'edu-workbench-start',id},location.origin);
+        };
+        window.addEventListener('message',connect);
+        const channel=new BroadcastChannel(id);
+        const timer=setTimeout(()=>{channel.close();port.postMessage({error:'工作台未返回，请核实弹窗权限或左侧排课进度'});},60000);
+        channel.onmessage=({data})=>{
+          clearTimeout(timer);channel.close();
+          port.postMessage(data);
+        };
+        button.click();
+        setTimeout(()=>window.removeEventListener('message',connect),60000);
+      };
+    }
+    box.oncancel=()=>{box.remove();port.postMessage({error:'已取消选择'});};
+    box.showModal();
+  }
+
+  function initStudentWorkbench(){
+    if(location.pathname!=='/workbench'||!window.opener)return;
+    const startRead=e=>{
+      if(e.origin!==location.origin||e.source!==window.opener||e.data?.kind!=='edu-workbench-start')return;
+      window.removeEventListener('message',startRead);
+      const link=e.data;
+      const channel=new BroadcastChannel(link.id);
+      let attempts=0;
+      const timer=setInterval(()=>{
+        const modal=Array.from(document.querySelectorAll('.el-message-box,.el-dialog')).find(el=>el.getClientRects().length);
+        if(modal&&modal.innerText.includes('提示')&&modal.innerText.includes('已存在对')&&modal.innerText.includes('课表修改')){
+          const buttons=Array.from(modal.querySelectorAll('button')).filter(b=>b.innerText.trim());
+          if(buttons.length===1&&buttons[0].innerText.trim()==='确定')buttons[0].click();
+        }
+        const side=Array.from(document.querySelectorAll('.content')).find(el=>el.innerText.includes('班级特点')&&el.innerText.includes('排课进度'));
+        const request=side&&!modal&&parseWorkbench(side.innerText);
+        if(++attempts<200&&(!request||attempts<8))return;
+        clearInterval(timer);
+        if(request&&confirm('将 '+request.code+' 的排课要求及 '+request.items.length+' 科课量返回发起查询的本机工具集？'))channel.postMessage({request});
+        else channel.postMessage({error:'未返回需求，请核对工作台科目与进度'});
+        channel.close();
+      },200);
+    };
+    window.addEventListener('message',startRead);
+    window.opener.postMessage('edu-workbench-ready',location.origin);
+  }
+  if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',initStudentWorkbench,{once:true});
+  else initStudentWorkbench();
+
+  if(window.opener&&location.pathname==='/teaching/pending'){
+    const receive=e=>{
+      if(e.source!==window.opener||!['file://','null'].includes(e.origin)||e.data?.kind!=='edu-pending-find'||!e.ports[0])return;
+      window.removeEventListener('message',receive);
+      const port=e.ports[0];
+      searchPending(e.data.name,port).catch(err=>port.postMessage({error:err.message}));
+    };
+    window.addEventListener('message',receive);
+    window.opener.postMessage('edu-pending-ready','*');
   }
 
   async function collectStudentSchedule(name) {
