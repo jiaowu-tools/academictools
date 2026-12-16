@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小蚁课表校区通勤核对助手
 // @namespace    local.codex.campus-commute-checker
-// @version      1.7.10
+// @version      1.8.2
 // @description  在小蚁教师课表页检查校区通勤冲突，并查找老师/督导共同空档
 // @match        https://www.antiedu.tech/*
 // @downloadURL  https://raw.githubusercontent.com/jiaowu-tools/academictools/main/campus-commute-checker.user.js
@@ -15,7 +15,7 @@
 
   // Version rule: keep this value in sync with @version above.
   // x.y.9 -> x.y.10 -> x.(y+1).0; when y=10 and z+1>10, roll to (x+1).0.0.
-  const SCRIPT_VERSION = '1.7.10';
+  const SCRIPT_VERSION = '1.8.2';
   const PANEL_POSITION_STORAGE_KEY = 'campus-commute-checker.panelPosition';
   const DRAFT_NOTE_POSITION_STORAGE_KEY = 'campus-commute-checker.draftNotePosition';
   const DRAFT_MODAL_POSITION_STORAGE_KEY = 'campus-commute-checker.draftModalPosition';
@@ -6477,7 +6477,7 @@
     return {code:lines[first-1],campus,form,dates,items,note:lines.slice(first+2,split).filter(s=>s!=='非班课').join('\n')};
   }
 
-  async function searchPending(name,port){
+  async function searchPending(name,port,multi=false){
     const visible=s=>Array.from(document.querySelectorAll(s)).filter(el=>el.getClientRects().length);
     const wait=async test=>{
       for(let i=0;i<150&&location.pathname==='/teaching/pending';i++){
@@ -6489,23 +6489,32 @@
     };
     const input=await wait(()=>visible('input[placeholder="请输入内容"]')[0]);
     const type=visible('input[placeholder="请选择"]')[0];
-    if(type.value!=='学生名称'){
+    const field=multi?'班号':'学生名称';
+    if(type.value!==field){
       type.click();
-      (await wait(()=>visible('.el-select-dropdown__item').find(el=>el.innerText.trim()==='学生名称'))).click();
+      (await wait(()=>visible('.el-select-dropdown__item').find(el=>el.innerText.trim()===field))).click();
     }
-    await wait(()=>type.value==='学生名称');
+    await wait(()=>type.value===field);
     input.value=name;
     input.dispatchEvent(new Event('input',{bubbles:true}));
     await sleep(100);
     const list=()=>visible('.list .item');
     const before=list().map(el=>el.innerText).join('');
     visible('button').find(el=>el.innerText.trim()==='搜索').click();
-    await wait(()=>input.value===name&&!visible('.el-loading-mask').length&&list().length&&list().map(el=>el.innerText).join('')!==before);
-    const matches=list().filter(el=>el.innerText.includes('一人班')&&
-      Array.from(el.innerText.matchAll(/[（(]([^（）()]+)[）)]/g)).some(m=>m[1].trim()===name))
+    let loading=false;
+    await wait(()=>{
+      if(visible('.el-loading-mask').length){loading=true;return false;}
+      return type.value===field&&input.value===name&&(loading||list().map(el=>el.innerText).join('')!==before);
+    });
+    const matches=list().filter(el=>{
+      const fields=Array.from(el.innerText.matchAll(/[（(]([^（）()]+)[）)]/g),m=>m[1].trim());
+      if(!multi)return el.innerText.includes('一人班')&&fields.includes(name);
+      const codes=el.innerText.normalize('NFKC').toUpperCase().match(/[A-Z0-9]+(?:[-_][A-Z0-9]+)*/g)||[];
+      return /^\d+$/.test(name)?fields.includes(name)||el.innerText.includes('班号：'+name+'\n'):codes.includes(name);
+    })
       .map(el=>[el,Array.from(el.querySelectorAll('button')).find(b=>b.innerText.trim()==='已审未排'&&!b.disabled&&b.classList.contains('el-button--primary'))])
       .filter(pair=>pair[1]);
-    if(!matches.length)throw Error('当前页无该姓名可进入的已审未排一人班');
+    if(!matches.length)throw Error('当前页没有对应的已审未排申请');
     const box=document.createElement('dialog');
     box.style.cssText='max-width:640px;padding:20px;border:1px solid #abc;border-radius:8px';
     box.textContent='确认待排申请 · '+name;
@@ -6589,60 +6598,84 @@
       if(e.source!==window.opener||!['file://','null'].includes(e.origin)||e.data?.kind!=='edu-pending-find'||!e.ports[0])return;
       window.removeEventListener('message',receive);
       const port=e.ports[0];
-      searchPending(e.data.name,port).catch(err=>port.postMessage({error:err.message}));
+      searchPending(e.data.name,port,e.data.multi===true).catch(err=>port.postMessage({error:err.message}));
     };
     window.addEventListener('message',receive);
     window.opener.postMessage('edu-pending-ready','*');
   }
 
-  async function collectStudentSchedule(name) {
-    const active=()=>location.pathname==='/curriculum/index';
-    const idle=()=>!Array.from(document.querySelectorAll('.el-loading-mask')).some(el=>el.getClientRects().length);
-    const wait=async check=>{
-      for(let i=0;i<150&&active();i++){
-        if(check())return;
+  function studentGridRows(startDate,endDate){
+    const headers=Array.from(document.querySelectorAll('.header .th')).slice(1);
+    const grid=document.querySelectorAll('.scale .row');
+    const days=1+(Date.parse(endDate)-Date.parse(startDate))/86400000;
+    if(grid.length!==1||headers.length!==days||grid[0].children.length!==days+1)return null;
+    const row=grid[0];
+    if(row.querySelectorAll('.text.time').length<2)return null;
+    const {baseMinutes,minutesPerPixel}=getRowTiming(row);
+    const rows=[];
+    for(let i=0;i<days;i++){
+      const date=addDays(startDate,i),cell=row.children[i+1];
+      if(!cell.getClientRects().length||parseScheduleHeaderDate(headers[i].innerText,date)!==date)return null;
+      for(const el of cell.children){
+        const css=getComputedStyle(el),rect=el.getBoundingClientRect();
+        if(!rect.height&&!el.innerText.trim()&&!el.style.top&&!el.style.height)continue;
+        const top=parseCssNumber(css.top,rect.y-cell.getBoundingClientRect().y);
+        const height=parseCssNumber(css.height,rect.height);
+        const start=Math.round(baseMinutes+top*minutesPerPixel);
+        const end=Math.round(baseMinutes+(top+height)*minutesPerPixel);
+        if(!el.classList.contains('item')||!(start>=0&&end>start&&end<=1440))throw Error(date+' 有未识别的课程，请核对');
+        const color=classifyColor(rgbToHex(css.backgroundColor));
+        const campus=color.type==='online'||/线上/.test(el.innerText)?'线上':color.campus||'未知';
+        const [teacher='',subject='']=el.innerText.trim().split(/\n+/);
+        rows.push({date,start,end,campus,teacher,subject});
+      }
+    }
+    return rows;
+  }
+
+  async function collectStudentSchedule(name,startDate,endDate){
+    if(!isIsoDate(startDate)||!isIsoDate(endDate)||startDate>endDate||Date.parse(endDate)-Date.parse(startDate)>365*86400000)throw Error('请核实起止日期');
+    const visible=s=>Array.from(document.querySelectorAll(s)).filter(el=>el.getClientRects().length);
+    const wait=async (fn,msg)=>{
+      for(let i=0;i<150;i++){
+        const result=fn();
+        if(result)return result;
         await sleep(100);
       }
-      throw Error('课表加载不完整，请重试');
+      throw Error(msg);
     };
-    const input=()=>document.querySelector('input[placeholder="请输入内容"]');
-    const button=()=>Array.from(document.querySelectorAll('button')).find(b=>b.innerText.trim()==='搜索');
-    const total=()=>Number(document.querySelector('.el-pagination__total')?.innerText.match(/\d+/)?.[0]);
-    const rows=()=>Array.from(document.querySelectorAll('.el-table__body-wrapper tbody tr'));
-    const page=()=>Number(document.querySelector('.el-pager .active')?.innerText||1);
-    await wait(()=>input()&&button()&&Number.isFinite(total())&&idle());
-    if(![...document.querySelectorAll('input')].some(el=>el.value==='学生名称')||
-      [...document.querySelectorAll('input[placeholder="开始日期"],input[placeholder="结束日期"]')].some(el=>el.value))throw Error('请核实查询类型和日期筛选');
-    input().value=name;
-    input().dispatchEvent(new Event('input',{bubbles:true}));
-    await sleep(100);
-    const read=()=>rows().map(r=>Array.from(r.cells,c=>c.innerText.trim()));
-    const headers=Array.from(document.querySelectorAll('.el-table__header-wrapper th'),c=>c.innerText.trim());
-    const item=(r,k)=>r[headers.indexOf(k)];
-    const minute=s=>/^(?:[01]\d|2[0-3]):[0-5]\d$/.test(s)?Number(s.slice(0,2))*60+Number(s.slice(3)):NaN;
-    const result=[];
-    let expected;
-    for(let n=1;n<=200;n++){
-      const before=JSON.stringify(read()),count=total();
-      const trigger=n===1?button():document.querySelector('.el-pagination .btn-next');
-      if(!trigger||trigger.disabled)throw Error('分页读取不完整');
-      trigger.click();
-      await wait(()=>idle()&&page()===n&&(total()!==count||JSON.stringify(read())!==before));
-      if(input().value!==name||!total())throw Error('未查到已排课程，请人工核对');
-      expected??=total();
-      const batch=read();
-      if(total()!==expected||!batch.length||expected>2000)throw Error('查询结果异常，请核实姓名');
-      for(const row of batch){
-        if(item(row,'姓名')!==name)throw Error('存在其他姓名，请核对查询结果');
-        const date=item(row,'上课日期'),start=minute(item(row,'起始时间')),end=minute(item(row,'结束时间'));
-        if(!isIsoDate(date)||!(end>start))throw Error('学生课表时间异常');
-        const campus=/线上|网课/.test(item(row,'课程形式'))?'线上':item(row,'校区')||'未知';
-        result.push({date,start,end,campus});
-      }
-      if(result.length===expected)return result;
-      if(result.length>expected)break;
-    }
-    throw Error('学生课表未完整读取');
+    const button=label=>visible('button').find(el=>el.innerText.trim()===label&&!el.disabled);
+    (await wait(()=>button('切换'),'没有找到课表管理的切换按钮')).click();
+    const input=await wait(()=>location.pathname==='/transfer/class'&&visible('input[placeholder="请选择学生"]')[0],'未进入学生查询');
+    input.click();
+    await sleep(350);
+    if(!input.readOnly)setNativeInputValue(input,name,{blur:false});
+    const options=()=>visible('.el-select-dropdown__item').filter(el=>el.innerText.trim()===name&&!el.classList.contains('is-disabled'));
+    await wait(()=>options().length,'找不到该学生，请核对姓名');
+    await sleep(450);
+    const matches=options();
+    if(matches.length!==1)throw Error('学生姓名不唯一或未找到，请在小蚁核实身份');
+    matches[0].click();
+    await wait(()=>input.value===name,'未能选中学生');
+    const range={startDate,endDate};
+    if(!await setScheduleDateFilters(range))throw Error('学生课表日期未选中');
+    const search=await wait(()=>button('搜索'),'没有找到学生搜索按钮');
+    let changed=false;
+    const observer=new MutationObserver(records=>{
+      if(records.some(m=>m.target.closest?.('.scale,.header,.el-loading-mask')||
+        [...m.addedNodes,...m.removedNodes].some(el=>el.matches?.('.scale,.header,.el-loading-mask')||el.querySelector?.('.scale,.el-loading-mask'))))changed=true;
+    });
+    observer.observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['class','style']});
+    try{
+      search.click();
+      await sleep(650);
+      await wait(()=>!visible('.el-loading-mask,.el-message--error').length&&studentGridRows(startDate,endDate),'未读取到完整学生课表');
+      await sleep(400);
+      const result=studentGridRows(startDate,endDate);
+      if(!result||input.value!==name||!isSameTeacherScheduleDateRange(getTeacherScheduleDateRange(),range)||visible('.el-loading-mask,.el-message--error').length)throw Error('姓名、日期或加载状态变化，请重查');
+      if(!changed&&!result.length&&!confirm('未检测到课表刷新。请核实小蚁已完成搜索，且所选日期确实没有课程。确认记录为 0 条？'))throw Error('空课表待核实');
+      return result;
+    }finally{observer.disconnect();}
   }
 
   if(window.opener&&location.pathname==='/curriculum/index'){
@@ -6653,9 +6686,10 @@
       if(typeof name!=='string'||!name.trim()||name.length>60)return;
       try{
         if(!confirm('请确认本次查询由你在本机教务工具集发起。查询 '+name+' 的课表？'))throw Error('已取消查询');
-        const rows=await collectStudentSchedule(name);
-        if(!confirm('请核实 '+name+' 的 '+rows.length+' 条课程均属同一学生。仅将日期、时间、校区返回发起查询的本地窗口？'))throw Error('未确认学生身份');
-        port.postMessage({rows});
+        const {startDate,endDate}=e.data;
+        const rows=await collectStudentSchedule(name,startDate,endDate);
+        if(!confirm(name+' · '+startDate+' 至 '+endDate+' 共 '+rows.length+' 条。确认将时间、校区、科目和老师返回本机工具集？'))throw Error('未确认学生身份');
+        port.postMessage({rows,startDate,endDate});
         alert('已返回本机智能排课，可切回工具集。');
       }catch(err){port.postMessage({error:err.message});}
       finally{port.close();}
@@ -6755,7 +6789,13 @@
             events.push({start:0,end:1440,campus:'时间待核'});
             break;
           }
-          events.push({start,end,campus});
+          const event={start,end,campus};
+          const label=block.innerText+' '+(block.title||'');
+          if(!/会议|请假|休息|占空|多人班|班课|停课/.test(label)){
+            const students=[...label.matchAll(/(?:学生|学员)(?:姓名|名称)?\s*[:：]\s*([\p{Script=Han}A-Za-z·]{2,20})(?=\s|$)/gu)];
+            if(students.length===1&&!/待定|未知|未绑定/.test(students[0][1]))event.student=students[0][1];
+          }
+          events.push(event);
         }
         if (!rest && !events.length && cell.innerText.trim()) events.push({start:0,end:1440,campus:'标记待核'});
         return {date,rest,events};
