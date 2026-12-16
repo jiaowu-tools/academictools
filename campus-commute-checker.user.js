@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小蚁课表校区通勤核对助手
 // @namespace    local.codex.campus-commute-checker
-// @version      1.7.4
+// @version      1.7.5
 // @description  在小蚁教师课表页检查校区通勤冲突，并查找老师/督导共同空档
 // @match        https://www.antiedu.tech/*
 // @downloadURL  https://raw.githubusercontent.com/jiaowu-tools/academictools/main/campus-commute-checker.user.js
@@ -15,7 +15,7 @@
 
   // Version rule: keep this value in sync with @version above.
   // x.y.9 -> x.y.10 -> x.(y+1).0; when y=10 and z+1>10, roll to (x+1).0.0.
-  const SCRIPT_VERSION = '1.7.4';
+  const SCRIPT_VERSION = '1.7.5';
   const PANEL_POSITION_STORAGE_KEY = 'campus-commute-checker.panelPosition';
   const DRAFT_NOTE_POSITION_STORAGE_KEY = 'campus-commute-checker.draftNotePosition';
   const DRAFT_MODAL_POSITION_STORAGE_KEY = 'campus-commute-checker.draftModalPosition';
@@ -1514,6 +1514,7 @@
         <div class="ccheck-view" id="ccheck-view-audit">
           <div class="ccheck-actions">
             <button class="ccheck-btn ccheck-btn-primary" type="button" data-action="scan-all">异常扫描</button>
+            <button class="ccheck-btn" type="button" data-action="copy-plan">复制排课占用</button>
             <button class="ccheck-btn" type="button" data-action="scan-visible">扫当前可见</button>
             <button class="ccheck-btn" type="button" data-action="clear">清除标记</button>
             <button class="ccheck-btn" type="button" data-action="export">导出CSV</button>
@@ -1648,6 +1649,10 @@
       const button = event.target.closest('button[data-action]');
       if (!button) return;
       const action = button.dataset.action;
+      if (action === 'copy-plan') {
+        copyPlanSchedule();
+        return;
+      }
       if (action === 'scan-all') {
         const scanMode = button.closest('#ccheck-view-audit') ? 'audit' : 'full';
         scanAll({ mode: scanMode });
@@ -6448,6 +6453,71 @@
 
   function escapeRegExp(value) {
     return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  }
+
+  function readPlanSchedule() {
+    const range = getTeacherScheduleDateRange();
+    const cols = getHeaderColumns();
+    if (!range || !cols.length || cols.at(-1).date !== range.endDate ||
+        cols.some(({label},i) => parseScheduleHeaderDate(label,addDays(range.startDate,i)) !== addDays(range.startDate,i)) ||
+        Array.from(document.querySelectorAll('.el-loading-mask')).some(el => el.getClientRects().length)) {
+      throw Error('请搜索后等待完整日期表头加载。');
+    }
+    const teachers = [];
+    for (const row of document.querySelectorAll('.scale .row')) {
+      const name = textOf(row.children[0]).trim();
+      const cells = Array.from(row.children).slice(3);
+      if (!name || !row.getClientRects().length) continue;
+      if (cells.length !== cols.length || teachers.some(t=>t.name===name)) throw Error('课表缺列或老师重名，请分批查询。');
+      const {baseMinutes, minutesPerPixel} = getRowTiming(row);
+      const days = cells.map((cell,i)=>{
+        const events = [];
+        const date = addDays(range.startDate,i);
+        if (!cell.getClientRects().length) throw Error(name+' '+date+' 未加载');
+        const rest = isRestBackgroundDateCell(cell) || hasExplicitDayOffMarkerText(textOf(cell));
+        const blocks = new Set(cell.querySelectorAll('.item'));
+        for (const child of cell.children) {
+          if (child.style.top && child.style.height && !child.querySelector('.item')) blocks.add(child);
+        }
+        for (const block of blocks) {
+          const style = getComputedStyle(block);
+          const rect = block.getBoundingClientRect();
+          const top = parseCssNumber(style.top,rect.y-cell.getBoundingClientRect().y);
+          const height = parseCssNumber(style.height,rect.height);
+          const start = Math.floor(baseMinutes+top*minutesPerPixel+0.001);
+          const end = Math.ceil(baseMinutes+(top+height)*minutesPerPixel-0.001);
+          const color = classifyColor(rgbToHex(style.backgroundColor));
+          const campus = color.type==='online' ? '线上' : color.campus || '未知';
+          if (!(start>=0 && start<end && end<=1440)) throw Error(name+' '+date+' 色块时间异常');
+          events.push({start,end,campus});
+        }
+        if (!rest && !events.length && textOf(cell).trim()) throw Error(name+' '+date+' 有未识别标记，请核实');
+        return {date,rest,events};
+      });
+      teachers.push({name,days});
+    }
+    if (!teachers.length) throw Error('没有读取到老师课表，请先搜索。');
+    return {kind:'edu-plan-v1',readAt:Date.now(),teachers};
+  }
+
+  async function copyPlanSchedule() {
+    try {
+      const data = readPlanSchedule();
+      const raw = JSON.stringify(data);
+      try { await navigator.clipboard.writeText(raw); }
+      catch {
+        const box = document.createElement('dialog');
+        box.innerHTML='<textarea readonly rows="8" cols="48"></textarea><form method="dialog"><button>关闭</button></form>';
+        document.body.append(box);
+        box.onclose=()=>box.remove();
+        box.firstChild.value=raw;
+        box.showModal();
+        box.firstChild.select();
+        setStatus('请按 Ctrl+C 复制排课占用');
+        return;
+      }
+      setStatus('已复制 '+data.teachers.length+' 位老师，每人 '+data.teachers[0].days.length+' 天');
+    } catch(error) { setStatus('未复制 · '+error.message); }
   }
 
   function collectEvents(scanTop) {
