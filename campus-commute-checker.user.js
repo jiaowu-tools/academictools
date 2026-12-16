@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小蚁课表校区通勤核对助手
 // @namespace    local.codex.campus-commute-checker
-// @version      1.7.8
+// @version      1.7.9
 // @description  在小蚁教师课表页检查校区通勤冲突，并查找老师/督导共同空档
 // @match        https://www.antiedu.tech/*
 // @downloadURL  https://raw.githubusercontent.com/jiaowu-tools/academictools/main/campus-commute-checker.user.js
@@ -15,7 +15,7 @@
 
   // Version rule: keep this value in sync with @version above.
   // x.y.9 -> x.y.10 -> x.(y+1).0; when y=10 and z+1>10, roll to (x+1).0.0.
-  const SCRIPT_VERSION = '1.7.8';
+  const SCRIPT_VERSION = '1.7.9';
   const PANEL_POSITION_STORAGE_KEY = 'campus-commute-checker.panelPosition';
   const DRAFT_NOTE_POSITION_STORAGE_KEY = 'campus-commute-checker.draftNotePosition';
   const DRAFT_MODAL_POSITION_STORAGE_KEY = 'campus-commute-checker.draftModalPosition';
@@ -6519,10 +6519,11 @@
         box.remove();
         if(!button.isConnected||button.disabled||input.value!==name||!el.innerText.startsWith(choice.textContent))return port.postMessage({error:'申请发生变化，请重查'});
         const id=crypto.randomUUID();
+        const track=el.innerText.match(/一人班\s*(雅思|托福)/)?.[1]||'';
         const connect=event=>{
           if(event.origin!==location.origin||event.data!=='edu-workbench-ready'||event.source?.opener!==window||event.source.location.pathname!=='/workbench')return;
           window.removeEventListener('message',connect);
-          event.source.postMessage({kind:'edu-workbench-start',id},location.origin);
+          event.source.postMessage({kind:'edu-workbench-start',id,track},location.origin);
         };
         window.addEventListener('message',connect);
         const channel=new BroadcastChannel(id);
@@ -6531,7 +6532,7 @@
           clearTimeout(timer);channel.close();
           port.postMessage(data);
         };
-        port.postMessage({stage:'已选择申请，等待工作台加载'});
+        port.postMessage({stage:'已选择申请，等待工作台加载',track});
         button.click();
         const watch=setInterval(()=>{
           if(location.pathname!=='/workbench')return;
@@ -6566,7 +6567,7 @@
         if(++attempts<200&&(!request||attempts<8))return;
         clearInterval(timer);
         if(request&&confirm('将 '+request.code+' 的排课要求及 '+request.items.length+' 科课量返回发起查询的本机工具集？')){
-          channel.postMessage({request});
+          channel.postMessage({request:{...request,track:link.track||''}});
           const notice=document.createElement('div');
           notice.style.cssText='position:fixed;top:12px;left:50%;transform:translateX(-50%);background:#175942;color:white;padding:10px 18px;z-index:99999';
           notice.textContent='已发送 '+request.items.length+' 科 · 请切回教务工具集核对';
@@ -6663,6 +6664,57 @@
     window.opener.postMessage('edu-student-ready','*');
   }
 
+  async function queryPlanTeachers({names,startDate,endDate},port){
+    if(!Array.isArray(names)||!names.length||!names.every(n=>typeof n==='string'&&n.trim()&&n.length<50)||
+       !isIsoDate(startDate)||!isIsoDate(endDate)||startDate>endDate||Date.parse(endDate)-Date.parse(startDate)>365*86400000)throw Error('教师或日期范围无效');
+    let cancelled=false;
+    port.onmessage=()=>{cancelled=true;};
+    for(let i=0;i<120&&(!findScheduleTeacherInput()||!findScheduleSearchButton());i++)await sleep(150);
+    if(!findScheduleTeacherInput())throw Error('未找到教师搜索框，请检查小蚁登录');
+    const jobs=[],missed=[];
+    for(let i=0;i<names.length;i+=5){
+      for(let date=startDate;date<=endDate;date=addDays(date,60)){
+        jobs.push({batch:names.slice(i,i+5),range:{startDate:date,endDate:[addDays(date,59),endDate].sort()[0]}});
+      }
+    }
+    while(jobs.length&&!cancelled&&isTeacherSchedulePage()){
+      const {batch,range}=jobs.shift();
+      const stage='查询 '+batch.join('、')+' · '+range.startDate+' 至 '+range.endDate;
+      port.postMessage({stage});
+      setStatus(stage);
+      try{
+        const previous=state.latestDiagramData;
+        const result=await applyScheduleSearchFiltersAndSearch(batch,range);
+        if(!result.ok)throw Error(result.message);
+        if(!state.latestDiagramData||state.latestDiagramData===previous)throw Error('未收到更新的课表');
+        if(!isSameTeacherScheduleDateRange(getTeacherScheduleDateRange(),range))throw Error('查询日期不一致');
+        const pack=readPlanSchedule();
+        pack.teachers=pack.teachers.filter(t=>batch.includes(t.name));
+        if(pack.teachers.length!==batch.length||pack.teachers.some(t=>t.days[0]?.date!==range.startDate||t.days.at(-1)?.date!==range.endDate))throw Error('姓名或日期不完整');
+        if(!cancelled)port.postMessage({pack});
+      }catch(err){
+        if(batch.length>1)jobs.unshift(...batch.map(n=>({batch:[n],range})));
+        else missed.push(batch[0]+' '+range.startDate+' '+err.message);
+      }
+    }
+    if(!cancelled){
+      if(jobs.length)throw Error('教师课表页已切换');
+      port.postMessage({done:true,missed});
+      setStatus('查询结束，请返回智能排课核对结果');
+    }
+    port.close();
+  }
+
+  if(window.opener&&isTeacherSchedulePage()){
+    const receive=e=>{
+      if(e.source!==window.opener||!['file://','null'].includes(e.origin)||e.data?.kind!=='edu-plan-teachers'||!e.ports[0])return;
+      window.removeEventListener('message',receive);
+      const port=e.ports[0];
+      queryPlanTeachers(e.data,port).catch(err=>port.postMessage({error:err.message}));
+    };
+    window.addEventListener('message',receive);
+    window.opener.postMessage('edu-teachers-ready','*');
+  }
   function readPlanSchedule() {
     const range = getTeacherScheduleDateRange();
     const cols = getHeaderColumns();
