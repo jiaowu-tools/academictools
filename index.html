@@ -6218,7 +6218,7 @@ const TeacherMatchApp = (() => {
     return `<strong class="match-course-title">${escape(title)}</strong>${version ? `<span class="match-course-version"><span class="match-stage match-stage-${type}">${escape(version)}</span></span>` : ''}`;
   }
 
-  const sheetLabel = name => /^sheet1$/i.test(name) || name === '英语' ? '英语科目' : (/^sheet2$/i.test(name) || /^理科(全职|兼职)$/.test(name) || name === '理科科目') ? '理科科目' : name;
+  const sheetLabel = name => /^sheet1$/i.test(name) || /英语|english/i.test(name) ? '英语科目' : (/^sheet2$/i.test(name) || /理科|科学|science|^全职$|^兼职$/i.test(name) || name === '理科科目') ? '理科科目' : name;
   function subjectRangeForSheet(name) { return sheetLabel(name) === '英语科目' ? '英语科目' : sheetLabel(name) === '理科科目' ? '理科科目' : ''; }
   function courseInRange(course, range) {
     if(!range)return true;
@@ -6295,8 +6295,8 @@ const TeacherMatchApp = (() => {
     }
     const merged=[];
     for (const course of result) {
-      const scienceSheet=/^理科(全职|兼职)$/.test(clean(course.sheet));
-      const previous=scienceSheet ? merged.find(item => /^理科(全职|兼职)$/.test(clean(item.sheet)) && item.label===course.label) : null;
+      const scienceSheet=sheetLabel(course.sheet)==='理科科目';
+      const previous=scienceSheet ? merged.find(item => sheetLabel(item.sheet)==='理科科目' && item.label===course.label) : null;
       if (!previous) { merged.push(course); continue; }
       for (const [name,entries] of course.teachers) {
         if (!previous.teachers.has(name)) previous.teachers.set(name,[]);
@@ -6318,11 +6318,11 @@ const TeacherMatchApp = (() => {
     }
     for(const sheet of sheets || []) {
       const name=clean(sheet.name);
-      if(!/^理科全职$|^理科兼职$/.test(name))continue;
+      if(sheetLabel(name)!=='理科科目')continue;
       const header=sheet.rows.findIndex(row=>clean(row[2])==='科目' && (clean(row[3])==='授课老师' || clean(row[3])==='兼职老师'));
       if(header<0)continue;
       const headerRow=sheet.rows[header] || [];
-      const partStart=name==='理科兼职' ? 3 : headerRow.findIndex(value=>clean(value)==='兼职老师');
+      const partStart=/兼职/i.test(name) ? 3 : headerRow.findIndex(value=>clean(value)==='兼职老师');
       for(let i=header+1;i<sheet.rows.length;i++) {
         const row=sheet.rows[i] || [];
         if(name==='理科兼职') collect(row.slice(3),parttime);
@@ -6730,7 +6730,7 @@ const TeacherMatchApp = (() => {
     let baseline=snapshot;try {baseline=JSON.parse(localStorage.getItem(CLOUD_CACHE_KEY)||'null')?.sheets || snapshot;}catch(error){}
     const lines=recognitionChanges(baseline,sheets);list.replaceChildren();
     for(const line of lines.length ? lines : ['与当前共享认定表相比，课程和老师内容没有变化。']){const li=document.createElement('li');li.textContent=line;list.appendChild(li);}
-    panel.open=true;
+    panel.open=false;
   }
   function requirementChanges(before,after) {
     const old=before || {requirements:[],note:''},next=after || {requirements:[],note:''},lines=[];
@@ -7106,7 +7106,11 @@ const TeacherMatchApp = (() => {
       const picked=courses.filter(course=>course.topLevel===category && courseInRange(course,sheet) && selected.has(course.id)).length;
       if(picked)button.textContent=category+' · 已选 '+picked;
       button.setAttribute('aria-pressed',String(activeCategory===category));
-      button.onclick=()=>{activeCategory=activeCategory===category ? '' : category;openGroups.clear();renderCourses();};
+      button.onclick=()=>{
+        activeCategory=category;openGroups.clear();renderCourses();
+        const target=[...document.querySelectorAll('#match-courses .match-group')].find(item=>item.dataset.category===category) || document.querySelector('#match-courses .match-group');
+        if(target){target.open=true;target.scrollIntoView({behavior:'smooth',block:'nearest'});}
+      };
       nav.appendChild(button);
     }
     const box = document.getElementById('match-courses'); box.innerHTML = '';
@@ -7122,7 +7126,7 @@ const TeacherMatchApp = (() => {
       groups.get(key).push(course);
     }
     for (const [key,items] of groups) {
-      const group=document.createElement('details'); group.className='match-group'; group.open=onlySelectedCourses || openGroups.has(key) || (searching && groups.size===1);
+      const group=document.createElement('details'); group.className='match-group'; group.dataset.groupKey=key; group.dataset.category=items[0].topLevel; group.open=onlySelectedCourses || openGroups.has(key) || searching;
       const summary=document.createElement('summary'); summary.textContent=onlySelectedCourses ? key : searching ? [...new Set([items[0].topLevel,items[0].subgroup])].join(' / ') : items[0].subgroup;
       const count=document.createElement('small');const picked=items.filter(c=>selected.has(c.id)).length;
       count.textContent=`${items.length} 项` + (picked ? ` · 已选 ${picked}` : '');summary.appendChild(count);
