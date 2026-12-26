@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         小蚁课表校区通勤核对助手
 // @namespace    local.codex.campus-commute-checker
-// @version      1.8.2
+// @version      1.8.3
 // @description  在小蚁教师课表页检查校区通勤冲突，并查找老师/督导共同空档
 // @match        https://www.antiedu.tech/*
 // @downloadURL  https://raw.githubusercontent.com/jiaowu-tools/academictools/main/campus-commute-checker.user.js
@@ -15,7 +15,7 @@
 
   // Version rule: keep this value in sync with @version above.
   // x.y.9 -> x.y.10 -> x.(y+1).0; when y=10 and z+1>10, roll to (x+1).0.0.
-  const SCRIPT_VERSION = '1.8.2';
+  const SCRIPT_VERSION = '1.8.3';
   const PANEL_POSITION_STORAGE_KEY = 'campus-commute-checker.panelPosition';
   const DRAFT_NOTE_POSITION_STORAGE_KEY = 'campus-commute-checker.draftNotePosition';
   const DRAFT_MODAL_POSITION_STORAGE_KEY = 'campus-commute-checker.draftModalPosition';
@@ -2682,12 +2682,21 @@
       .trim();
   }
 
+  function resolveSmartMeetingYear(token, month, day, now) {
+    if (token === '明年') return now.getFullYear() + 1;
+    if (token === '今年') return now.getFullYear();
+    if (token) return parseInt(token, 10);
+    const halfYearAgo = new Date(now.getFullYear(), now.getMonth() - 6, now.getDate());
+    const candidate = new Date(now.getFullYear(), month - 1, day);
+    return now.getFullYear() + (candidate < halfYearAgo ? 1 : 0);
+  }
+
   function parseSmartMeetingDate(text, now = new Date()) {
     const source = String(text || '');
-    const explicitPattern = /(?:(\d{4})[年\/.-])?(\d{1,2})\s*(?:月|[\/.-])\s*(\d{1,2})\s*(?:日|号)?/g;
+    const explicitPattern = /(?:(\d{4}\s*[年\/.-]|明年|今年)\s*)?(\d{1,2})\s*(?:月|[\/.-])\s*(\d{1,2})\s*(?:日|号)?/g;
     let match = explicitPattern.exec(source);
     while (match) {
-      const year = match[1] ? Number(match[1]) : now.getFullYear();
+      const year = resolveSmartMeetingYear(match[1], Number(match[2]), Number(match[3]), now);
       const date = makeDateInput(year, Number(match[2]), Number(match[3]));
       if (date) return date;
       match = explicitPattern.exec(source);
@@ -2715,17 +2724,19 @@
 
   function parseSmartMeetingDateRange(text, now = new Date()) {
     const source = String(text || '');
-    const pattern = /(?:(\d{4})年)?(\d{1,2})(?:月|[\/.-])(\d{1,2})(?:日|号)?\s*(?:至|到|-|~|～)\s*(?:(\d{4})年)?(\d{1,2})(?:月|[\/.-])(\d{1,2})(?:日|号)?/gu;
+    const pattern = /(?:(\d{4}\s*[年\/.-]|明年|今年)\s*)?(\d{1,2})(?:月|[\/.-])(\d{1,2})(?:日|号)?\s*(?:至|到|-|~|～)\s*(?:(\d{4}\s*[年\/.-]|明年|今年)\s*)?(\d{1,2})(?:月|[\/.-])(\d{1,2})(?:日|号)?/gu;
     let match;
     while ((match = pattern.exec(source))) {
-      const startYear = match[1] ? Number(match[1]) : now.getFullYear();
       const startMonth = Number(match[2]);
       const startDay = Number(match[3]);
       const endMonth = Number(match[5]);
       const endDay = Number(match[6]);
-      const endYear = match[4]
-        ? Number(match[4])
-        : (endMonth < startMonth || (endMonth === startMonth && endDay < startDay) ? startYear + 1 : startYear);
+      const rollover = endMonth < startMonth || (endMonth === startMonth && endDay < startDay) ? 1 : 0;
+      const explicitEnd = match[4] && resolveSmartMeetingYear(match[4], endMonth, endDay, now);
+      const startYear = !match[1] && explicitEnd
+        ? explicitEnd - rollover
+        : resolveSmartMeetingYear(match[1], startMonth, startDay, now);
+      const endYear = explicitEnd || startYear + rollover;
       const startDate = makeDateInput(startYear, startMonth, startDay);
       const endDate = makeDateInput(endYear, endMonth, endDay);
       if (startDate && endDate) return { startDate, endDate };
@@ -8794,6 +8805,26 @@
   }
 
   function assertSelfTestSmartMeetingTextParsing() {
+    const december = new Date(2026, 11, 26, 12);
+    for (const [label, expected] of [
+      ['明年1月5日', '2027-01-05'], ['1.5', '2027-01-05'], ['1月5日', '2027-01-05'],
+      ['12月26日', '2026-12-26'], ['明年12月30日', '2027-12-30'],
+      ['今年1月5日', '2026-01-05'], ['2026年1月5日', '2026-01-05']
+    ]) {
+      const draft = parseSmartMeetingText('会议：教务例会\n' + label + ' 09:00-10:35\n紫金校区线下 小教室\n参会人：金潇洒', {
+        now: december, meetingFormKind: 'single'
+      });
+      if (!draft.ok || draft.date !== expected || draft.meetingName !== '教务例会'
+        || draft.startTime !== '09:00' || draft.endTime !== '10:35' || draft.durationMinutes !== 95
+        || draft.meetingMode !== 'offline' || draft.meetingCampus !== '紫金港'
+        || draft.meetingClassroomPrefix !== 'V' || draft.teachers.join(',') !== '金潇洒') {
+        throw new Error('跨年会议识别错误 ' + label + JSON.stringify(draft));
+      }
+    }
+    const january = parseSmartMeetingDateRange('1月5日至1月20日', december);
+    if (january?.startDate !== '2027-01-05' || january.endDate !== '2027-01-20') {
+      throw new Error('跨年预排会议日期错误');
+    }
     const singleAcademicResearchMeeting = parseSmartMeetingText('国际学科教研\n9月18周二14:05-14:50（M1004）\n参会人：\n马思雨、胡帅添、姚心雨、戴天成、卢娜、庞锐、沈豪杰、晋梓豪、李佳明、吕安、王璐滢、郑菲、付蕾、唐韵琪', {
       now: new Date(2026, 7, 8, 9, 0),
       meetingFormKind: 'single'
